@@ -96,6 +96,10 @@ type Environment struct {
 
 	Config cfg.RPCConfig
 
+	// HeavyRequests bounds concurrent heavy calls; shared by all
+	// environments of a node. nil means no limit.
+	HeavyRequests *HeavyRequestLimiter
+
 	// cache of chunked genesis data.
 	genChunks []string
 }
