@@ -418,6 +418,12 @@ type RPCConfig struct {
 	// Maximum size of request header, in bytes
 	MaxHeaderBytes int `mapstructure:"max_header_bytes"`
 
+	// Maximum total size, in bytes, of the blocks loaded for one page of
+	// block_search, or of tx_search with prove=true. A larger page is refused
+	// before any block is loaded; a page of a single block is always served.
+	// 0 means no limit.
+	MaxSearchPageBytes int64 `mapstructure:"max_search_page_bytes"`
+
 	// The path to a file containing certificate that is used to create the HTTPS server.
 	// Might be either absolute path or path related to CometBFT's config directory.
 	//
@@ -463,6 +469,7 @@ func DefaultRPCConfig() *RPCConfig {
 		MaxRequestBatchSize: 10,             // maximum requests in a JSON-RPC batch request
 		MaxBodyBytes:        int64(1000000), // 1MB
 		MaxHeaderBytes:      1 << 20,        // same as the net/http default
+		MaxSearchPageBytes:  32 << 20,       // 32 MiB of raw blocks per search page
 
 		TLSCertFile: "",
 		TLSKeyFile:  "",
@@ -514,6 +521,9 @@ func (cfg *RPCConfig) ValidateBasic() error {
 	}
 	if cfg.MaxHeaderBytes < 0 {
 		return cmterrors.ErrNegativeField{Field: "max_header_bytes"}
+	}
+	if cfg.MaxSearchPageBytes < 0 {
+		return errors.New("max_search_page_bytes can't be negative")
 	}
 	return nil
 }
