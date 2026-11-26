@@ -284,6 +284,13 @@ func (idx *BlockerIndexer) matchRange(
 
 LOOP:
 	for ; it.Valid(); it.Next() {
+		// Check first: entries skipped below (outside the height bounds,
+		// unparsable) must not keep a cancelled scan going.
+		select {
+		case <-ctx.Done():
+			break LOOP
+		default:
+		}
 		var (
 			eventValue string
 			err        error
@@ -340,12 +347,6 @@ LOOP:
 			} else if withinBounds {
 				idx.setTmpHeights(tmpHeights, it)
 			}
-		}
-
-		select {
-		case <-ctx.Done():
-			break LOOP
-		default:
 		}
 	}
 
@@ -428,7 +429,15 @@ func (idx *BlockerIndexer) match(
 		}
 		defer it.Close()
 
+	LOOP_EQ:
 		for ; it.Valid(); it.Next() {
+			// Check first: entries skipped below (outside the height bounds,
+			// unparsable) must not keep a cancelled scan going.
+			select {
+			case <-ctx.Done():
+				break LOOP_EQ
+			default:
+			}
 
 			keyHeight, err := parseHeightFromEventKey(it.Key())
 			if err != nil {
@@ -445,10 +454,6 @@ func (idx *BlockerIndexer) match(
 			}
 
 			idx.setTmpHeights(tmpHeights, it)
-
-			if err := ctx.Err(); err != nil {
-				break
-			}
 		}
 
 		if err := it.Error(); err != nil {
@@ -469,6 +474,13 @@ func (idx *BlockerIndexer) match(
 
 	LOOP_EXISTS:
 		for ; it.Valid(); it.Next() {
+			// Check first: entries skipped below (outside the height bounds,
+			// unparsable) must not keep a cancelled scan going.
+			select {
+			case <-ctx.Done():
+				break LOOP_EXISTS
+			default:
+			}
 
 			keyHeight, err := parseHeightFromEventKey(it.Key())
 			if err != nil {
@@ -485,13 +497,6 @@ func (idx *BlockerIndexer) match(
 			}
 
 			idx.setTmpHeights(tmpHeights, it)
-
-			select {
-			case <-ctx.Done():
-				break LOOP_EXISTS
-
-			default:
-			}
 		}
 
 		if err := it.Error(); err != nil {
@@ -512,6 +517,13 @@ func (idx *BlockerIndexer) match(
 
 	LOOP_CONTAINS:
 		for ; it.Valid(); it.Next() {
+			// Check first: entries skipped below (outside the height bounds,
+			// unparsable) must not keep a cancelled scan going.
+			select {
+			case <-ctx.Done():
+				break LOOP_CONTAINS
+			default:
+			}
 			eventValue, err := parseValueFromEventKey(it.Key())
 			if err != nil {
 				continue
@@ -532,13 +544,6 @@ func (idx *BlockerIndexer) match(
 					continue
 				}
 				idx.setTmpHeights(tmpHeights, it)
-			}
-
-			select {
-			case <-ctx.Done():
-				break LOOP_CONTAINS
-
-			default:
 			}
 		}
 		if err := it.Error(); err != nil {
