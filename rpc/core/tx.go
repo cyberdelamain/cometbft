@@ -3,9 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
-	"sort"
 
-	cmtmath "github.com/cometbft/cometbft/libs/math"
 	cmtquery "github.com/cometbft/cometbft/libs/pubsub/query"
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
 	rpctypes "github.com/cometbft/cometbft/rpc/jsonrpc/types"
@@ -17,10 +15,18 @@ import (
 // transaction is in the mempool, invalidated, or was not sent in the first
 // place.
 // More: https://docs.cometbft.com/v0.38/spec/rpc/#tx
-func (env *Environment) Tx(_ *rpctypes.Context, hash []byte, prove bool) (*ctypes.ResultTx, error) {
+func (env *Environment) Tx(ctx *rpctypes.Context, hash []byte, prove bool) (*ctypes.ResultTx, error) {
 	// if index is disabled, return error
 	if _, ok := env.TxIndexer.(*null.TxIndex); ok {
 		return nil, fmt.Errorf("transaction indexing is disabled")
+	}
+
+	if prove { // loads a full block
+		_, done, err := env.startHeavy(ctx, heavyBlock)
+		if err != nil {
+			return nil, err
+		}
+		defer done()
 	}
 
 	r, err := env.TxIndexer.Get(hash)
@@ -72,46 +78,33 @@ func (env *Environment) TxSearch(
 		return nil, err
 	}
 
-	results, err := env.TxIndexer.Search(ctx.Context(), q)
+	ctx, done, err := env.startHeavy(ctx, heavySearch)
 	if err != nil {
 		return nil, err
 	}
+	defer done()
 
-	// sort results (must be done before pagination)
-	switch orderBy {
-	case "desc":
-		sort.Slice(results, func(i, j int) bool {
-			if results[i].Height == results[j].Height {
-				return results[i].Index > results[j].Index
-			}
-			return results[i].Height > results[j].Height
-		})
-	case "asc", "":
-		sort.Slice(results, func(i, j int) bool {
-			if results[i].Height == results[j].Height {
-				return results[i].Index < results[j].Index
-			}
-			return results[i].Height < results[j].Height
-		})
-	default:
-		return nil, errors.New("expected order_by to be either `asc` or `desc` or empty")
-	}
-
-	// paginate results
-	totalCount := len(results)
-	perPage := env.validatePerPage(perPagePtr)
-
-	page, err := validatePage(pagePtr, perPage, totalCount)
+	results, totalCount, err := env.searchTxPage(ctx.Context(), q, orderBy, pagePtr, perPagePtr)
 	if err != nil {
 		return nil, err
 	}
+	pageSize := len(results)
 
-	skipCount := validateSkipCount(page, perPage)
-	pageSize := cmtmath.MinInt(perPage, totalCount-skipCount)
+	if prove {
+		heights := make([]int64, 0, pageSize)
+		for _, r := range results {
+			heights = append(heights, r.Height)
+		}
+		if err := env.checkSearchPageBytes(heights); err != nil {
+			return nil, err
+		}
+	}
 
 	apiResults := make([]*ctypes.ResultTx, 0, pageSize)
-	for i := skipCount; i < skipCount+pageSize; i++ {
-		r := results[i]
+	for _, r := range results {
+		if err := ctx.Context().Err(); err != nil {
+			return nil, err
+		}
 
 		var proof types.TxProof
 		if prove {

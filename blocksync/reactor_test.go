@@ -557,31 +557,34 @@ func TestFilterMsgBytes(t *testing.T) {
 		},
 		{
 			// After catching up, the pool stops but in-flight responses from our
-			// own requests arrive after the switch to consensus. The peer is
-			// honest and must not be disconnected.
-			name: "allows late BlockResponse after pool stops for consensus switch",
+			// own requests arrive after the switch to consensus. The response
+			// is dropped; the peer is honest and must not be disconnected.
+			name: "drops late BlockResponse within the grace period after the consensus switch",
 			setup: func(t *testing.T) *Reactor {
 				r := newFilterReactor(t, true)
-				require.NoError(t, r.pool.Stop())
-				return r
-			},
-			chID:    BlocksyncChannel,
-			peer:    unexpected,
-			bytesFn: blockResponseBytes,
-		},
-		{
-			// Any connected peer can reach this path once the pool is stopped,
-			// so the sig-count guard must still apply here.
-			name: "rejects oversized BlockResponse after pool stops for consensus switch",
-			setup: func(t *testing.T) *Reactor {
-				r := newFilterReactor(t, true)
+				r.poolStoppedAt.Store(time.Now().UnixNano())
 				require.NoError(t, r.pool.Stop())
 				return r
 			},
 			chID:      BlocksyncChannel,
 			peer:      unexpected,
-			bytesFn:   func(t *testing.T) []byte { return blockResponseBytesWithSigs(t, types.MaxVotesCount+1, 0) },
-			expectErr: "too many commit signatures",
+			bytesFn:   blockResponseBytes,
+			expectErr: p2p.ErrDropMsg.Error(),
+		},
+		{
+			// Once the grace period is over no request of ours can still be in
+			// flight, so a BlockResponse is unsolicited.
+			name: "rejects BlockResponse after the grace period",
+			setup: func(t *testing.T) *Reactor {
+				r := newFilterReactor(t, true)
+				r.poolStoppedAt.Store(time.Now().Add(-lateResponseGrace - time.Second).UnixNano())
+				require.NoError(t, r.pool.Stop())
+				return r
+			},
+			chID:      BlocksyncChannel,
+			peer:      unexpected,
+			bytesFn:   blockResponseBytes,
+			expectErr: "blocksync has finished",
 		},
 		{
 			name:      "rejects unsolicited BlockResponse with no requesters",
@@ -841,22 +844,22 @@ func NewByzantineReactor(conR *Reactor) *ByzantineReactor {
 // if we have it. Otherwise, we'll respond saying we don't have it.
 // Byzantine modification: if corruptedBlock is set, send the wrong Block.
 func (bcR *ByzantineReactor) respondToPeer(msg *bcproto.BlockRequest, src p2p.Peer) (queued bool) {
+	if sc, ok := src.(sendQueueChecker); ok && !sc.CanSend(BlocksyncChannel) {
+		bcR.Logger.Debug("Send queue full, drop block request", "peer", src.ID(), "height", msg.Height)
+		return false
+	}
+
 	block := bcR.store.LoadBlock(msg.Height)
 	if block == nil {
-		bcR.Logger.Info("Peer asking for a block we don't have", "src", src, "height", msg.Height)
+		bcR.Logger.Debug("Peer asking for a block we don't have", "src", src, "height", msg.Height)
 		return src.TrySend(p2p.Envelope{
 			ChannelID: BlocksyncChannel,
 			Message:   &bcproto.NoBlockResponse{Height: msg.Height},
 		})
 	}
 
-	state, err := bcR.blockExec.Store().Load()
-	if err != nil {
-		bcR.Logger.Error("loading state", "err", err)
-		return false
-	}
 	var extCommit *types.ExtendedCommit
-	voteExtensionEnabled := state.ConsensusParams.ABCI.VoteExtensionsEnabled(msg.Height)
+	voteExtensionEnabled := (types.ABCIParams{VoteExtensionsEnableHeight: bcR.voteExtensionsEnableHeight.Load()}).VoteExtensionsEnabled(msg.Height)
 	incorrectBlock := bcR.corruptedBlock == msg.Height
 	if voteExtensionEnabled && !incorrectBlock || !voteExtensionEnabled && incorrectBlock {
 		extCommit = bcR.store.LoadBlockExtendedCommit(msg.Height)

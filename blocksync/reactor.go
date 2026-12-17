@@ -26,6 +26,9 @@ const (
 
 	defaultIntervalSwitchToConsensus = 1 * time.Second
 
+	// Slightly above maxPendingRequestsPerPeer (20).
+	blocksyncSendQueueCapacity = 32
+
 	// interval for trying to apply a block
 	intervalTrySync = 10 * time.Millisecond
 
@@ -35,6 +38,11 @@ const (
 	// defaultNoBlockTimeout is the
 	defaultNoBlockTimeout = 30 * time.Second
 )
+
+// Optional CanSend; *p2p.peer has it, Peer interface does not.
+type sendQueueChecker interface {
+	CanSend(chID byte) bool
+}
 
 type consensusReactor interface {
 	// for when we switch from blocksync reactor and block sync to
@@ -90,8 +98,28 @@ type Reactor struct {
 	// interval for asking other peers their base (min) and height (max) blocks
 	intervalStatusUpdate time.Duration
 
+	// When the pool stopped for the switch to consensus, in unix nanoseconds.
+	// Zero until then.
+	poolStoppedAt atomic.Int64
+
+	// voteExtensionsEnableHeight is the chain's vote extension enable height.
+	// It is read from state when the reactor is created and again in
+	// Enable, so that answering a BlockRequest does not load state.
+	// It is NOT refreshed while the node runs. Vote extensions are off on
+	// Gonka (height 0). If a param change ever enables them, every node has
+	// to restart before it serves blocks above that height. Until then it
+	// sends them without their extended commit, and syncing peers reject
+	// them.
+	voteExtensionsEnableHeight atomic.Int64
+
 	metrics *Metrics
 }
+
+// lateResponseGrace is how long after the switch to consensus an answer to one
+// of our own block requests may still arrive. Such an answer is dropped without
+// being decoded and its sender stays connected. After the grace period a
+// BlockResponse can only be unsolicited.
+var lateResponseGrace = 60 * time.Second // not const so tests can override it
 
 // NewReactorWithAddr returns new Reactor instance with local address
 func NewReactor(
@@ -158,6 +186,7 @@ func NewReactor(
 		intervalSwitchToConsensus: defaultIntervalSwitchToConsensus,
 		intervalStatusUpdate:      intervalStatusUpdate,
 	}
+	r.voteExtensionsEnableHeight.Store(state.ConsensusParams.ABCI.VoteExtensionsEnableHeight)
 
 	r.BaseReactor = *p2p.NewBaseReactor("Blocksync", r)
 
@@ -230,6 +259,7 @@ func (r *Reactor) Enable(state sm.State) error {
 	r.Logger.Info("Enabling blocksync reactor")
 
 	r.initialState = state
+	r.voteExtensionsEnableHeight.Store(state.ConsensusParams.ABCI.VoteExtensionsEnableHeight)
 	r.pool.mtx.Lock()
 	r.pool.height = state.LastBlockHeight + 1
 	r.pool.updateMaxPeerHeight()
@@ -257,7 +287,7 @@ func (r *Reactor) GetChannels() []*p2p.ChannelDescriptor {
 		{
 			ID:                  BlocksyncChannel,
 			Priority:            5,
-			SendQueueCapacity:   1000,
+			SendQueueCapacity:   blocksyncSendQueueCapacity,
 			RecvBufferCapacity:  50 * 4096,
 			RecvMessageCapacity: MaxMsgSize,
 			MessageType:         &bcproto.Message{},
@@ -287,35 +317,33 @@ func (r *Reactor) RemovePeer(peer p2p.Peer, _ any) {
 
 // respondToPeer loads a block and sends it to the requesting peer,
 // if we have it. Otherwise, we'll respond saying we don't have it.
-func (r *Reactor) respondToPeer(msg *bcproto.BlockRequest, src p2p.Peer) {
+func (r *Reactor) respondToPeer(msg *bcproto.BlockRequest, src p2p.Peer) (queued bool) {
+	// Skip loading the block when the peer's send queue is full.
+	if sc, ok := src.(sendQueueChecker); ok && !sc.CanSend(BlocksyncChannel) {
+		r.Logger.Debug("Send queue full, drop block request", "peer", src.ID(), "height", msg.Height)
+		return false
+	}
+
 	// Load the block directly in proto form to skip the BlockFromProto+ToProto round-trip.
 	bl := r.store.LoadBlockProto(msg.Height)
 	if bl == nil {
-		r.Logger.Info("Peer asking for a block we don't have", "src", src, "height", msg.Height)
-		src.TrySend(p2p.Envelope{
+		r.Logger.Debug("Peer asking for a block we don't have", "src", src, "height", msg.Height)
+		return src.TrySend(p2p.Envelope{
 			ChannelID: BlocksyncChannel,
 			Message:   &bcproto.NoBlockResponse{Height: msg.Height},
 		})
-
-		return
-	}
-
-	state, err := r.blockExec.Store().Load()
-	if err != nil {
-		r.Logger.Error("Unable to load the state", "err", err)
-		return
 	}
 
 	var extCommit *types.ExtendedCommit
-	if state.ConsensusParams.ABCI.VoteExtensionsEnabled(msg.Height) {
+	if (types.ABCIParams{VoteExtensionsEnableHeight: r.voteExtensionsEnableHeight.Load()}).VoteExtensionsEnabled(msg.Height) {
 		extCommit = r.store.LoadBlockExtendedCommit(msg.Height)
 		if extCommit == nil {
 			r.Logger.Error("Found block in store with no extended commit", "height", msg.Height)
-			return
+			return false
 		}
 	}
 
-	src.TrySend(p2p.Envelope{
+	return src.TrySend(p2p.Envelope{
 		ChannelID: BlocksyncChannel,
 		Message: &bcproto.BlockResponse{
 			Block:     bl,
@@ -371,12 +399,19 @@ func (r *Reactor) FilterMsgBytes(chID byte, src p2p.Peer, msgBytes []byte) error
 	if !r.enabled.Load() {
 		return errors.New("unsolicited BlockResponse: blocksync not active")
 	}
-	// Pool has stopped (switched to consensus). Requests we sent before the
-	// transition are still in flight; the peers are honest and must not be
-	// disconnected for answering our own requests. Still enforce the sig-count
-	// guard below, since any connected peer can reach this path now.
+	// Pool has stopped (switched to consensus). Nothing reads a block any
+	// more, so no BlockResponse is decoded from here on. Requests we sent
+	// before the transition may still be in flight: for a grace period the
+	// answer is dropped and the peer, which is honest, stays connected. After
+	// that any BlockResponse is unsolicited and its sender is disconnected.
+	// With adaptive sync the pool keeps running next to consensus, so this
+	// branch is not taken and the pending-request check below applies.
 	if !r.pool.IsRunning() {
-		return validateMaxVotes(stub.BlockResponse)
+		stoppedAt := r.poolStoppedAt.Load()
+		if stoppedAt != 0 && time.Since(time.Unix(0, stoppedAt)) <= lateResponseGrace {
+			return fmt.Errorf("late BlockResponse from peer %s after the switch to consensus: %w", src.ID(), p2p.ErrDropMsg)
+		}
+		return fmt.Errorf("unsolicited BlockResponse from peer %s: blocksync has finished", src.ID())
 	}
 
 	// ensure we have an outstanding request to this peer
@@ -553,6 +588,9 @@ FOR_LOOP:
 			}
 
 			r.Logger.Info("Time to switch to consensus mode!", "height", height)
+			// Set before the pool stops, so the filter never sees a
+			// stopped pool without a stop time.
+			r.poolStoppedAt.Store(time.Now().UnixNano())
 			if err := r.pool.Stop(); err != nil {
 				r.Logger.Error("Error stopping pool", "err", err)
 			}

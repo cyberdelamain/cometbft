@@ -248,6 +248,35 @@ max_body_bytes = {{ .RPC.MaxBodyBytes }}
 # Maximum size of request header, in bytes
 max_header_bytes = {{ .RPC.MaxHeaderBytes }}
 
+# Maximum total size, in bytes, of the blocks loaded for one page of
+# block_search, or of tx_search with prove=true. A larger page is refused
+# before any block is loaded ("use a smaller per_page"); a page of a single
+# block is always served. 0 means no limit.
+max_search_page_bytes = {{ .RPC.MaxSearchPageBytes }}
+
+# Maximum number of heavy calls running at the same time, counted separately
+# for searches (tx_search, block_search) and single block reads (block,
+# block_by_hash, block_results, tx with prove=true). Public RPC (HTTP and
+# websocket) and the in-process client (Cosmos SDK gRPC/REST) each get their
+# own slots. A call that finds all slots of its class taken waits briefly, then
+# fails as busy. 0 means no limit.
+max_concurrent_heavy_requests = {{ .RPC.MaxConcurrentHeavyRequests }}
+
+# Maximum duration of one heavy call (the calls above), including the wait for
+# a slot, over any transport. Never shorter than timeout_broadcast_tx_commit +
+# 1s, the HTTP write timeout (11s with the defaults). 0 means no limit beyond
+# the caller's deadline; a call from a websocket client that has disconnected
+# then runs until the server notices, up to two ping periods (about a minute).
+heavy_request_timeout = "{{ .RPC.HeavyRequestTimeout }}"
+
+# Maximum number of index entries one condition of a tx_search query may match
+# (a tx counts once per matching event attribute; later conditions of an AND
+# count only entries that also match the earlier ones). A condition over the
+# limit is applied after a narrower one; a query whose every condition is over
+# the limit fails with "narrow the query" (e.g. add tx.height bounds).
+# Results are paged before they are decoded. 0 means no limit.
+max_tx_search_matches = {{ .RPC.MaxTxSearchMatches }}
+
 # The path to a file containing certificate that is used to create the HTTPS server.
 # Might be either absolute path or path related to CometBFT's config directory.
 # If the certificate is signed by a certificate authority,

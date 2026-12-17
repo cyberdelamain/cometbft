@@ -60,6 +60,18 @@ func New(node *nm.Node) *Local {
 
 var _ rpcclient.Client = (*Local)(nil)
 
+// rpcCtx carries the caller's context into the heavy calls (searches and
+// block loads), so a cancelled or expired caller stops the work it started.
+// Every other method keeps the client's own context, as in v0.38.21: a
+// broadcast, for one, must report its CheckTx result even if the caller has
+// given up, since the tx may already be in the mempool.
+func (c *Local) rpcCtx(ctx context.Context) *rpctypes.Context {
+	if ctx == nil {
+		return c.ctx
+	}
+	return &rpctypes.Context{Ctx: ctx}
+}
+
 // SetLogger allows to set a logger on the client.
 func (c *Local) SetLogger(l log.Logger) {
 	c.Logger = l
@@ -156,16 +168,16 @@ func (c *Local) GenesisChunked(_ context.Context, id uint) (*ctypes.ResultGenesi
 	return c.env.GenesisChunked(c.ctx, id)
 }
 
-func (c *Local) Block(_ context.Context, height *int64) (*ctypes.ResultBlock, error) {
-	return c.env.Block(c.ctx, height)
+func (c *Local) Block(ctx context.Context, height *int64) (*ctypes.ResultBlock, error) {
+	return c.env.Block(c.rpcCtx(ctx), height)
 }
 
-func (c *Local) BlockByHash(_ context.Context, hash []byte) (*ctypes.ResultBlock, error) {
-	return c.env.BlockByHash(c.ctx, hash)
+func (c *Local) BlockByHash(ctx context.Context, hash []byte) (*ctypes.ResultBlock, error) {
+	return c.env.BlockByHash(c.rpcCtx(ctx), hash)
 }
 
-func (c *Local) BlockResults(_ context.Context, height *int64) (*ctypes.ResultBlockResults, error) {
-	return c.env.BlockResults(c.ctx, height)
+func (c *Local) BlockResults(ctx context.Context, height *int64) (*ctypes.ResultBlockResults, error) {
+	return c.env.BlockResults(c.rpcCtx(ctx), height)
 }
 
 func (c *Local) Header(_ context.Context, height *int64) (*ctypes.ResultHeader, error) {
@@ -184,28 +196,28 @@ func (c *Local) Validators(_ context.Context, height *int64, page, perPage *int)
 	return c.env.Validators(c.ctx, height, page, perPage)
 }
 
-func (c *Local) Tx(_ context.Context, hash []byte, prove bool) (*ctypes.ResultTx, error) {
-	return c.env.Tx(c.ctx, hash, prove)
+func (c *Local) Tx(ctx context.Context, hash []byte, prove bool) (*ctypes.ResultTx, error) {
+	return c.env.Tx(c.rpcCtx(ctx), hash, prove)
 }
 
 func (c *Local) TxSearch(
-	_ context.Context,
+	ctx context.Context,
 	query string,
 	prove bool,
 	page,
 	perPage *int,
 	orderBy string,
 ) (*ctypes.ResultTxSearch, error) {
-	return c.env.TxSearch(c.ctx, query, prove, page, perPage, orderBy)
+	return c.env.TxSearch(c.rpcCtx(ctx), query, prove, page, perPage, orderBy)
 }
 
 func (c *Local) BlockSearch(
-	_ context.Context,
+	ctx context.Context,
 	query string,
 	page, perPage *int,
 	orderBy string,
 ) (*ctypes.ResultBlockSearch, error) {
-	return c.env.BlockSearch(c.ctx, query, page, perPage, orderBy)
+	return c.env.BlockSearch(c.rpcCtx(ctx), query, page, perPage, orderBy)
 }
 
 func (c *Local) BroadcastEvidence(_ context.Context, ev types.Evidence) (*ctypes.ResultBroadcastEvidence, error) {

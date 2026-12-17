@@ -96,6 +96,11 @@ type Environment struct {
 
 	Config cfg.RPCConfig
 
+	// HeavyRequests bounds concurrent heavy calls. A node gives its public
+	// RPC server and its in-process callers separate limiters. nil means no
+	// limit.
+	HeavyRequests *HeavyRequestLimiter
+
 	// cache of chunked genesis data.
 	genChunks []string
 }

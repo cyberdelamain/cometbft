@@ -418,6 +418,39 @@ type RPCConfig struct {
 	// Maximum size of request header, in bytes
 	MaxHeaderBytes int `mapstructure:"max_header_bytes"`
 
+	// Maximum total size, in bytes, of the blocks loaded for one page of
+	// block_search, or of tx_search with prove=true. A larger page is refused
+	// before any block is loaded; a page of a single block is always served.
+	// 0 means no limit.
+	MaxSearchPageBytes int64 `mapstructure:"max_search_page_bytes"`
+
+	// Maximum number of heavy calls running at the same time, counted
+	// separately for searches (tx_search, block_search) and single block reads
+	// (block, block_by_hash, block_results, tx with prove=true), so slow
+	// searches cannot hold up block reads. Public RPC (HTTP and websocket) and
+	// the in-process client (Cosmos SDK gRPC/REST) each get their own slots,
+	// so one cannot starve the other. A call that finds all slots of its class
+	// taken waits briefly, then fails as busy. 0 means no limit.
+	MaxConcurrentHeavyRequests int `mapstructure:"max_concurrent_heavy_requests"`
+
+	// Maximum duration of one heavy call (the same calls as above), including
+	// the wait for a slot, over any transport: HTTP, websocket or the
+	// in-process client. It is never shorter than TimeoutBroadcastTxCommit +
+	// 1s, the HTTP write timeout that bounded these calls before (11s with the
+	// defaults). 0 means no limit beyond the caller's own deadline; then a
+	// call from a websocket client that has disconnected runs until the
+	// server notices, up to two ping periods (about a minute).
+	HeavyRequestTimeout time.Duration `mapstructure:"heavy_request_timeout"`
+
+	// Maximum number of index entries one condition of a tx_search query may
+	// match (a tx with several matching event attributes counts once per
+	// attribute; later conditions of an AND count only entries that survive
+	// the intersection). A condition over the limit is applied after a
+	// narrower one instead; a query whose every condition is over the limit
+	// fails with "narrow the query" instead of using unbounded memory.
+	// Results are paged before they are decoded. 0 means no limit.
+	MaxTxSearchMatches int `mapstructure:"max_tx_search_matches"`
+
 	// The path to a file containing certificate that is used to create the HTTPS server.
 	// Might be either absolute path or path related to CometBFT's config directory.
 	//
@@ -463,6 +496,11 @@ func DefaultRPCConfig() *RPCConfig {
 		MaxRequestBatchSize: 10,             // maximum requests in a JSON-RPC batch request
 		MaxBodyBytes:        int64(1000000), // 1MB
 		MaxHeaderBytes:      1 << 20,        // same as the net/http default
+		MaxSearchPageBytes:  32 << 20,       // 32 MiB of raw blocks per search page
+
+		MaxConcurrentHeavyRequests: 8,
+		HeavyRequestTimeout:        10 * time.Second,
+		MaxTxSearchMatches:         100000,
 
 		TLSCertFile: "",
 		TLSKeyFile:  "",
@@ -514,6 +552,18 @@ func (cfg *RPCConfig) ValidateBasic() error {
 	}
 	if cfg.MaxHeaderBytes < 0 {
 		return cmterrors.ErrNegativeField{Field: "max_header_bytes"}
+	}
+	if cfg.MaxSearchPageBytes < 0 {
+		return errors.New("max_search_page_bytes can't be negative")
+	}
+	if cfg.MaxConcurrentHeavyRequests < 0 {
+		return errors.New("max_concurrent_heavy_requests can't be negative")
+	}
+	if cfg.HeavyRequestTimeout < 0 {
+		return errors.New("heavy_request_timeout can't be negative")
+	}
+	if cfg.MaxTxSearchMatches < 0 {
+		return errors.New("max_tx_search_matches can't be negative")
 	}
 	return nil
 }

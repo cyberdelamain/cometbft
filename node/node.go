@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -83,6 +84,12 @@ type Node struct {
 	prometheusSrv     *http.Server
 	pprofSrv          *http.Server
 	pprofLn           net.Listener
+
+	// heavy request slots: one set for the public RPC server, one for every
+	// in-process client (ConfigureRPC), so neither can starve the other
+	rpcHeavyRequestsOnce   sync.Once
+	rpcHeavyRequests       *rpccore.HeavyRequestLimiter
+	rpcPublicHeavyRequests *rpccore.HeavyRequestLimiter
 }
 
 type waitSyncReactor interface {
@@ -843,6 +850,8 @@ func (n *Node) ConfigureRPC() (*rpccore.Environment, error) {
 		Logger: n.Logger.With("module", "rpc"),
 
 		Config: *n.config.RPC,
+
+		HeavyRequests: n.heavyRequestLimiter(),
 	}
 	if err := rpcCoreEnv.InitGenesisChunks(); err != nil {
 		return nil, err
@@ -850,8 +859,32 @@ func (n *Node) ConfigureRPC() (*rpccore.Environment, error) {
 	return &rpcCoreEnv, nil
 }
 
-func (n *Node) startRPC() ([]net.Listener, error) {
+func (n *Node) heavyRequestLimiter() *rpccore.HeavyRequestLimiter {
+	n.initHeavyRequestLimiters()
+	return n.rpcHeavyRequests
+}
+
+func (n *Node) initHeavyRequestLimiters() {
+	n.rpcHeavyRequestsOnce.Do(func() {
+		n.rpcHeavyRequests = rpccore.NewHeavyRequestLimiter(n.config.RPC.MaxConcurrentHeavyRequests)
+		n.rpcPublicHeavyRequests = rpccore.NewHeavyRequestLimiter(n.config.RPC.MaxConcurrentHeavyRequests)
+	})
+}
+
+// configurePublicRPC is ConfigureRPC for the node's own RPC server: same
+// environment, but heavy calls draw from the public set of slots.
+func (n *Node) configurePublicRPC() (*rpccore.Environment, error) {
 	env, err := n.ConfigureRPC()
+	if err != nil {
+		return nil, err
+	}
+	n.initHeavyRequestLimiters()
+	env.HeavyRequests = n.rpcPublicHeavyRequests
+	return env, nil
+}
+
+func (n *Node) startRPC() ([]net.Listener, error) {
+	env, err := n.configurePublicRPC()
 	if err != nil {
 		return nil, err
 	}
